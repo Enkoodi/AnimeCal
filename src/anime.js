@@ -15,6 +15,16 @@ function toHttps(url) {
   return u;
 }
 
+/** 封面是否来自 Bangumi 图床（lain.bgm.tv 在部分国内网络不可达） */
+export function isBangumiCoverUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    return /(^|\.)bgm\.tv$/i.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function toHalfWidth(s) {
   return s
     .replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
@@ -828,16 +838,31 @@ export function importFromBangumi(bangumiItem) {
   });
 }
 
+/**
+ * 用 Bangumi 结果补全播出区间。只写「这次真的拿到了」的字段：
+ * 源站缺数据（未定档、接口降级）时不能把已有信息抹成空。
+ */
 export function backfillAirRange(animeId, info) {
-  return updateMyAnime(animeId, {
-    startDate: info.start_date || info.air_date || info.date || null,
-    endDate: info.end_date || null,
-    totalEpisodes: info.eps || info.total_episodes || info.totalEpisodes || null,
-    episodeDates: info.episode_dates,
-    weekday: info.weekday != null ? info.weekday : undefined,
-    airTime: info.air_time || undefined,
-    cover: info.images?.common || info.image || undefined,
-  });
+  const patch = {};
+  const startDate = info.start_date || info.air_date || info.date;
+  if (startDate) patch.startDate = startDate;
+  if (info.end_date) patch.endDate = info.end_date;
+  const eps = info.eps || info.total_episodes || info.totalEpisodes;
+  if (eps != null) patch.totalEpisodes = eps;
+  if (Array.isArray(info.episode_dates) && info.episode_dates.length) patch.episodeDates = info.episode_dates;
+  if (info.weekday != null) patch.weekday = info.weekday;
+  if (info.air_time) patch.airTime = info.air_time;
+  // 封面：只在本地还没有、或本地是 Bangumi 图床而新来源不是时才换。
+  // 已经换成 yuc 的 hdslb 链接的封面不要被换回去 —— 那个图床在部分网络不可达。
+  const cover = info.images?.common || info.image;
+  if (cover) {
+    const current = loadData().myAnime.find(a => a.id === animeId)?.cover || '';
+    if (!current || (isBangumiCoverUrl(current) && !isBangumiCoverUrl(cover))) {
+      patch.cover = cover;
+    }
+  }
+  if (!Object.keys(patch).length) return { success: true, message: '无变化' };
+  return updateMyAnime(animeId, patch);
 }
 
 export function batchAddAnime(animeList) {

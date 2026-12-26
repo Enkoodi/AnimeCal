@@ -208,6 +208,7 @@ export async function getSubjectBrief(subjectId) {
     name_cn: data.name_cn || data.name,
     eps: data.eps || data.total_episodes || null,
     start_date,
+    rating: data.rating?.score ?? null,
   };
 }
 

@@ -5,6 +5,7 @@
  */
 import * as AnimeStore from './anime.js';
 import { initBackground } from './background.js';
+import { fillCover } from './cover.js';
 import { invoke } from '@tauri-apps/api/core';
 
 const CELL_STATE = {
@@ -59,13 +60,17 @@ function openClearDialog() {
     const eps = AnimeStore.getEpisodeStatusList(anime);
     const watched = eps.filter(e => e.watched).length;
     return `<div class="dialog-item">
-      <img class="dialog-item-cover" src="${anime.cover || ''}" alt="${anime.name}" onerror="this.style.visibility='hidden'"/>
+      <img class="dialog-item-cover" alt="" data-cover="${String(anime.cover || '').replace(/"/g, '&quot;')}"/>
       <div class="dialog-item-info">
         <div class="dialog-item-name">${anime.name}</div>
         <div class="dialog-item-sub">已看 ${watched}/${eps.length} 集</div>
       </div>
     </div>`;
   }).join('');
+
+  document.querySelectorAll('#clear-dialog-list .dialog-item-cover').forEach(img => {
+    fillCover(img, img.dataset.cover || '');
+  });
 
   document.getElementById('clear-dialog').hidden = false;
 }
@@ -107,7 +112,7 @@ function render() {
       : `已看 ${watchedCount}/${airedCount} 集`;
     return `
       <div class="follow-item">
-        <img class="follow-cover" src="${anime.cover || ''}" alt="${anime.name}" onerror="this.style.visibility='hidden'"/>
+        <img class="follow-cover" alt="" data-cover="${String(anime.cover || '').replace(/"/g, '&quot;')}"/>
         <div class="follow-info">
           <div class="follow-title">${anime.name}</div>
           <div class="follow-sub">${sub}${anime.airTime ? ' · ' + anime.airTime : ''}</div>
@@ -116,6 +121,10 @@ function render() {
         <button class="unfollow-btn" data-id="${anime.id}" title="取消追番">&times;</button>
       </div>`;
   }).join('');
+
+  container.querySelectorAll('.follow-cover').forEach(img => {
+    fillCover(img, img.dataset.cover || '');
+  });
 
   container.querySelectorAll('.unfollow-btn').forEach(btn => {
     btn.addEventListener('click', async () => {

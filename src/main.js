@@ -21,6 +21,7 @@ import {
   setTheme,
 } from './background.js';
 import { THEMES, themeButtonHtml } from './theme.js';
+import { fillCover, migrateCoversToReachableHost } from './cover.js';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 let calendar = null;
@@ -105,12 +106,9 @@ function showAnimeDetail(date) {
   if (animeList.length === 0) {
     container.innerHTML = `<div class="empty-state"><div class="empty-icon">TV</div>这天没有关注的番剧更新</div>`;
   } else {
-    const fallbackCover = 'data:image/svg+xml,' + encodeURIComponent(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="64"><rect fill="#0f3460" width="48" height="64"/><text fill="#666" x="50%" y="50%" text-anchor="middle" dy=".3em" font-size="10">暂无</text></svg>`
-    );
     container.innerHTML = animeList.map(item => `
       <div class="anime-item ${item.watched ? 'watched' : ''}" data-id="${item.id}" data-ep="${item.episode}" title="${item.watched ? '点击标记为未看' : '点击标记为已看'}">
-        <img class="anime-cover" src="${item.cover || fallbackCover}" alt="${item.name}" onerror="this.src='${fallbackCover}'"/>
+        <img class="anime-cover" alt="" data-cover="${String(item.cover || '').replace(/"/g, '&quot;')}"/>
         <div class="anime-info">
           <div class="anime-title">${item.name}</div>
           ${item.airTime ? `<div class="anime-time">${item.airTime}</div>` : ''}
@@ -122,6 +120,9 @@ function showAnimeDetail(date) {
     `).join('');
 
     container.querySelectorAll('.anime-item').forEach(el => {
+      // 封面走缩略图缓存（命中即本地，未命中先上远端并后台补缓存），拿不到就留占位
+      const coverImg = el.querySelector('.anime-cover');
+      fillCover(coverImg, coverImg?.dataset.cover || '');
       el.addEventListener('click', () => {
         AnimeStore.toggleEpisodeWatched(el.dataset.id, el.dataset.ep);
         refreshMainUi();
@@ -553,6 +554,12 @@ async function listenExternalUpdates() {
 }
 
 async function init() {
+  // 封面先换到可达的图床再渲染，避免首屏闪一批破图
+  try {
+    migrateCoversToReachableHost();
+  } catch (err) {
+    console.warn('封面迁移失败', err);
+  }
   initCalendar();
   bindEvents();
   initWindowDragging();

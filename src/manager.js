@@ -6,6 +6,7 @@ import * as BangumiAPI from './bangumi.js';
 import * as YucAPI from './yuc.js';
 import * as Cache from './cache.js';
 import { initBackground } from './background.js';
+import { ensureThumb } from './cover.js';
 import { invoke } from '@tauri-apps/api/core';
 
 let bangumiSeasonResults = {};
@@ -196,6 +197,15 @@ async function findBestBangumiMatch(item) {
   return best;
 }
 
+/** 一次性放完的番剧（网络放送 + 全N话）：返回「每集都落在同一天」的 episodeDates，
+ *  交由 buildEpisodeSchedule 合并成当天连播；不满足条件返回 null（仍按周推算）。 */
+function batchEpisodeDates(item) {
+  if (!item || !item.batchRelease) return null;
+  const n = Number(item.totalEpisodes);
+  if (!Number.isInteger(n) || n < 1 || !item.yucStartDate) return null;
+  return new Array(n).fill(item.yucStartDate);
+}
+
 async function toggleOrAddSeasonItem(el, item) {
   const existing = matchMyAnime(item, AnimeStore.getMyAnime());
   if (existing) {
@@ -212,6 +222,8 @@ async function toggleOrAddSeasonItem(el, item) {
 
   el.style.opacity = '0.5';
   try {
+    // 一次性放完的（网络放送 + 全N话）：所有集数都压在同一天，不按周往后再推
+    const batchDates = batchEpisodeDates(item);
     let payload;
     try {
       showToast('正在匹配播出日期...');
@@ -225,6 +237,11 @@ async function toggleOrAddSeasonItem(el, item) {
         idForMatch = best.id;
         detail = await BangumiAPI.getSubjectDetail(best.id);
       }
+      const eps = batchDates
+        ? batchDates.length
+        : (detail.eps || detail.total_episodes || item.totalEpisodes);
+      // 封面优先用 yuc.wiki 的（hdslb 图床，国内可达）；Bangumi 的 lain.bgm.tv 只作兜底
+      const yucCover = item.cover || '';
       payload = {
         ...item,
         id: idForMatch,
@@ -232,13 +249,15 @@ async function toggleOrAddSeasonItem(el, item) {
         name_cn: detail.name_cn || item.name,
         weekday: detail.weekday ?? item.weekday,
         air_time: detail.air_time || item.airTime || '',
-        start_date: detail.start_date || detail.air_date || item.yucStartDate,
-        end_date: detail.end_date || null,
-        eps: detail.eps || detail.total_episodes || item.totalEpisodes,
-        total_episodes: detail.eps || detail.total_episodes || item.totalEpisodes,
-        episode_dates: detail.episode_dates,
-        image: detail.image || item.cover,
-        images: detail.images || item.images || { common: item.cover },
+        start_date: batchDates
+          ? batchDates[0]
+          : (detail.start_date || detail.air_date || item.yucStartDate),
+        end_date: batchDates ? batchDates[0] : (detail.end_date || null),
+        eps,
+        total_episodes: eps,
+        episode_dates: batchDates || detail.episode_dates,
+        image: yucCover || detail.image || '',
+        images: { ...(detail.images || {}), common: yucCover || detail.images?.common || detail.image || '' },
         rating: detail.rating,
       };
     } catch {
@@ -250,9 +269,11 @@ async function toggleOrAddSeasonItem(el, item) {
         name: item.name_cn || item.name,
         name_cn: item.name_cn || item.name,
         air_time: item.airTime || '',
-        start_date: item.yucStartDate || item.air_date || null,
-        end_date: null,
-        episode_dates: null,
+        start_date: batchDates
+          ? batchDates[0]
+          : (item.yucStartDate || item.air_date || null),
+        end_date: batchDates ? batchDates[0] : null,
+        episode_dates: batchDates || null,
         image: item.cover || item.image || '',
         images: { common: item.cover || item.image || '' },
       };
@@ -316,43 +337,108 @@ function initSeasonFilters() {
   });
 }
 
-async function loadSeason(forceRefresh = false) {
-  const container = document.getElementById('bangumi-season');
-
-  // 先读本地缓存：有且未过期（且季度未变）则直接渲染，打开更快、离线也能用
-  if (!forceRefresh) {
-    const cached = Cache.readSeasonCache();
-    if (cached && Cache.isCacheFresh(cached, undefined, currentSeasons())) {
-      bangumiSeasonResults = cached.byWeekday || {};
-      seasonTotal = cached.total || 0;
-      if (seasonTotal > 0) {
-        renderBangumiSeason();
-        loadThumbnails();
-        return;
+/** 把一组季度数据套用到界面：更新全局、渲染、后台续拉缩略图 */
+function applySeasonData(byWeekday, total) {
+  // 换数据时把已取到的缩略图按 key 带过去，避免同一张封面再走一遍 IndexedDB / 网络
+  const carried = new Map();
+  for (const w in bangumiSeasonResults) {
+    for (const it of bangumiSeasonResults[w]) {
+      if (it.thumb) carried.set(it.key, it.thumb);
+    }
+  }
+  const next = byWeekday || {};
+  for (const w in next) {
+    for (const it of next[w]) {
+      const thumb = carried.get(it.key);
+      if (thumb && !it.thumb) {
+        it.thumb = thumb;
+        it.__thumbDone = true;
       }
     }
   }
+  bangumiSeasonResults = next;
+  seasonTotal = total || 0;
+  renderBangumiSeason();
+  if (seasonTotal > 0) loadThumbnails();
+}
 
-  container.innerHTML = '<div class="loading"><div class="spinner"></div>正在获取番剧信息...</div>';
+/**
+ * 抓一次 yuc.wiki 并与缓存比对，只有数据真的变了才替换缓存。
+ * 拉不到（yuc / Bangumi 不可用）或源站条目明显缺失时，缓存原样保留：不写入、不清空。
+ * @returns {Promise<{status:'changed'|'same'|'empty'|'fail', message?:string, byWeekday?:object, total?:number}>}
+ */
+async function syncSeasonCache() {
+  const seasons = currentSeasons();
+  const cached = Cache.readSeasonCache();
+  const sameSeason = Cache.isSameSeason(cached, seasons);
+
+  let next;
   try {
-    const { byWeekday, total, errors } = await YucAPI.loadSeasonAnime();
-    bangumiSeasonResults = byWeekday;
-    seasonTotal = total;
-    AnimeStore.setLastFetch();
-    if (total > 0) {
-      renderBangumiSeason();
-      const { keepKeys } = Cache.writeSeasonCache(byWeekday, total, currentSeasons());
-      Cache.pruneThumbs(keepKeys);
-      loadThumbnails();
-      enrichSeasonInfo();
-    } else if (errors.length) {
-      container.innerHTML = `<div class="loading">加载失败: ${errors.join('；')}</div>`;
-    } else {
-      container.innerHTML = '<div class="loading">暂无本季/下季番剧数据（下季临近新季度才发布）</div>';
-    }
-  } catch (error) {
-    container.innerHTML = `<div class="loading">加载失败: ${error.message}，可点右上角「刷新列表」重试</div>`;
+    next = await YucAPI.loadSeasonAnime();
+  } catch (err) {
+    return { status: 'fail', message: err.message };
   }
+  if (next.errors.length) return { status: 'fail', message: next.errors.join('；') };
+  if (!next.total) return { status: 'empty' };
+  // 同一季却少了过半条目：多半是页面改版/解析失败，按「数据缺失」处理，不覆盖缓存
+  if (sameSeason && cached.total >= 10 && next.total < cached.total * 0.5) {
+    return { status: 'fail', message: '季度列表数据不完整' };
+  }
+
+  const merged = sameSeason
+    ? Cache.mergeSeasonData(cached.byWeekday, next.byWeekday)
+    : { byWeekday: next.byWeekday, total: next.total, changed: true };
+
+  if (!merged.changed) {
+    Cache.markChecked(seasons);
+    return { status: 'same' };
+  }
+  const { keepKeys } = Cache.writeSeasonCache(
+    merged.byWeekday, merged.total, seasons, { keepPrev: sameSeason }
+  );
+  Cache.pruneThumbs(keepKeys);
+  return { status: 'changed', byWeekday: merged.byWeekday, total: merged.total };
+}
+
+async function loadSeason(forceRefresh = false) {
+  const container = document.getElementById('bangumi-season');
+  const seasons = currentSeasons();
+  const cached = Cache.readSeasonCache();
+  const usable = Cache.isSameSeason(cached, seasons) && (cached.total || 0) > 0;
+
+  // 缓存按季度保留：先把它渲染出来，不让用户对着空白等网络
+  if (usable) applySeasonData(cached.byWeekday, cached.total);
+
+  const due = forceRefresh || !usable || Cache.needsCheck(seasons);
+  if (!due) return;
+
+  if (!usable) {
+    container.innerHTML = '<div class="loading"><div class="spinner"></div>正在获取番剧信息...</div>';
+  }
+  if (forceRefresh) showToast(usable ? '正在检查季度列表...' : '正在获取番剧列表...');
+
+  const res = await syncSeasonCache();
+  if (res.status === 'changed') {
+    applySeasonData(res.byWeekday, res.total);
+    enrichSeasonInfo();
+    if (forceRefresh) showToast('季度列表已更新');
+    return;
+  }
+
+  if (forceRefresh) {
+    if (res.status === 'same') showToast('季度列表已是最新');
+    else if (res.status === 'empty') showToast('暂无新番剧数据');
+    else showToast(`检查失败（${res.message}），已保留本地数据`);
+  }
+
+  if (!usable) {
+    container.innerHTML = res.status === 'empty'
+      ? '<div class="loading">暂无本季/下季番剧数据（下季临近新季度才发布）</div>'
+      : `<div class="loading">加载失败: ${res.message}，可点右上角「刷新列表」重试</div>`;
+    return;
+  }
+  // 缓存可用但这次没连上：界面保持缓存渲染，顺手补齐缺失的 Bangumi 信息
+  enrichSeasonInfo();
 }
 
 /** 简易并发池：按固定并发度依次消费 items */
@@ -377,61 +463,15 @@ function formatShortDate(ymd) {
   return `${Number(m[2])}月${Number(m[3])}日`;
 }
 
-/** 把封面图缩小为缩略图 dataURL（最长边 160px，JPEG），控制缓存体积 */
-function downscaleToThumb(blob) {
-  return new Promise((resolve) => {
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const MAX = 160;
-        const w0 = img.naturalWidth || MAX;
-        const h0 = img.naturalHeight || MAX;
-        const scale = Math.min(1, MAX / w0);
-        const w = Math.max(1, Math.round(w0 * scale));
-        const h = Math.max(1, Math.round(h0 * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', 0.75));
-      } catch {
-        resolve(null);
-      } finally {
-        URL.revokeObjectURL(url);
-      }
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
-    img.src = url;
-  });
-}
-
-/** 加载单条封面的缩略图：先读 IndexedDB，缺失才拉取 + 缩小 + 存回 */
+/** 加载单条封面的缩略图：索引缓存优先，缺失才下载缩小存回（见 cover.js） */
 async function loadThumbToItem(item) {
   if (!item.cover || item.__thumbDone) return;
   item.__thumbDone = true;
-  let thumb = await Cache.getThumb(item.cover);
-  if (thumb) {
-    item.thumb = thumb;
-    const imgEl = thumbImgEls.get(item.key);
-    if (imgEl) imgEl.src = thumb;
-    return;
-  }
-  try {
-    // hdslb 图床有 Referer 防盗链，带上会 403；必须显式去掉 Referer
-    const res = await fetch(item.cover, { cache: 'no-store', referrerPolicy: 'no-referrer' });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    thumb = await downscaleToThumb(blob);
-    if (thumb) {
-      item.thumb = thumb;
-      const imgEl = thumbImgEls.get(item.key);
-      if (imgEl) imgEl.src = thumb;
-      await Cache.saveThumb(item.cover, thumb);
-    }
-  } catch {
-    /* 拉取失败则保留远程原图 */
-  }
+  const thumb = await ensureThumb(item.cover);
+  if (!thumb) return;
+  item.thumb = thumb;
+  const imgEl = thumbImgEls.get(item.key);
+  if (imgEl) imgEl.src = thumb;
 }
 
 /** 后台并发加载所有条目的缩略图（不阻塞列表渲染） */
@@ -444,8 +484,17 @@ async function loadThumbnails() {
 }
 
 /**
+ * 是否还需要去 Bangumi 补：本次会话没补过，且缓存里缺 id 或评分。
+ * 缓存里已带 bangumiId + 评分的条目直接跳过，避免每次复查把整季重搜一遍。
+ */
+function needsEnrich(item) {
+  return !item.__enriched && (item.bangumiId == null || item.rating == null);
+}
+
+/**
  * 后台为季度列表从 Bangumi 补全真实信息（首播日期、总集数、评分、bangumiId）。
- * 条目总数仍以 yuc.wiki 为准；此处只做逐条信息补全，Bangumi 连不上时保留 yuc 备用值。
+ * 条目总数仍以 yuc.wiki 为准；此处只做逐条信息补全，Bangumi 连不上时保留 yuc 备用值，
+ * 且只有真的补到了新内容才回写缓存。
  */
 async function enrichSeasonInfo() {
   if (enrichInProgress) return;
@@ -453,38 +502,44 @@ async function enrichSeasonInfo() {
   for (const w in bangumiSeasonResults) {
     for (const it of bangumiSeasonResults[w]) items.push(it);
   }
-  const need = items.filter(it => !it.__enriched);
+  const need = items.filter(needsEnrich);
   if (!need.length) return;
 
   enrichInProgress = true;
   let updated = 0;
   try {
     await runPool(need, async (item) => {
+      let info = null;
       try {
-        const best = await findBestBangumiMatch(item);
-        if (!best || !best.id) return;
-        item.bangumiId = best.id;
-        item.__enriched = true;
-        if (best.rating != null) item.rating = best.rating;
-        if (best.name_cn && !item.name_cn) item.name_cn = best.name_cn;
-        let eps = best.eps ?? null;
-        let startDate = best.start_date ?? null;
-        if (eps == null || startDate == null) {
-          try {
-            const brief = await BangumiAPI.getSubjectBrief(best.id);
-            eps = eps ?? brief.eps ?? null;
-            startDate = startDate ?? brief.start_date ?? null;
-          } catch {
-            /* 摘要失败忽略 */
-          }
+        if (item.bangumiId != null) {
+          // 已知 id：只补缺的字段，取不到就等下次复查，不做二次搜索
+          info = await BangumiAPI.getSubjectBrief(item.bangumiId);
+        } else {
+          const best = await findBestBangumiMatch(item);
+          if (!best || !best.id) return;
+          item.bangumiId = best.id;
+          if (best.name_cn && !item.name_cn) item.name_cn = best.name_cn;
+          info = { eps: best.eps ?? null, start_date: best.start_date ?? null, rating: best.rating ?? null };
         }
-        // bangumi 数据优先：真实集数与首播日覆盖 yuc 的未知/默认值
-        if (eps != null) item.totalEpisodes = eps;
-        if (startDate) item.startDate = startDate;
-        updated++;
       } catch {
-        /* 单条失败忽略 */
+        return; // 单条失败忽略：缓存不动，下次再补
       }
+      item.__enriched = true;
+      let touched = false;
+      // bangumi 数据优先：真实集数、首播日、评分覆盖 yuc 的未知/占位值
+      if (info.eps != null && info.eps !== item.totalEpisodes) {
+        item.totalEpisodes = info.eps;
+        touched = true;
+      }
+      if (info.start_date && info.start_date !== item.startDate) {
+        item.startDate = info.start_date;
+        touched = true;
+      }
+      if (info.rating != null && info.rating !== item.rating) {
+        item.rating = info.rating;
+        touched = true;
+      }
+      if (touched) updated++;
     }, 4);
   } finally {
     enrichInProgress = false;
@@ -580,7 +635,7 @@ function renderBangumiSeason() {
       ].filter(Boolean).join(' · ');
       const coverSrc = item.thumb || item.cover || '';
       return `<div class="bangumi-item ${alreadyAdded ? 'selected' : ''}" data-key="${item.key}">
-        <img src="${coverSrc}" alt="${item.name}" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'" onload="this.style.display=''"/>
+        <img src="${coverSrc}" alt="${item.name}" loading="lazy" referrerpolicy="no-referrer"/>
         <div class="bangumi-item-info">
           <div class="bangumi-item-title">${item.name}</div>
           <div class="bangumi-item-meta">${seasonTag}${meta}</div>
@@ -593,7 +648,12 @@ function renderBangumiSeason() {
   thumbImgEls.clear();
   container.querySelectorAll('.bangumi-item').forEach(el => {
     const img = el.querySelector('img');
-    if (img) thumbImgEls.set(el.dataset.key, img);
+    if (img) {
+      // CSP 不放行内联事件：失败隐藏、恢复显示都改用监听器
+      img.addEventListener('error', () => { img.style.display = 'none'; });
+      img.addEventListener('load', () => { img.style.display = ''; });
+      thumbImgEls.set(el.dataset.key, img);
+    }
     el.addEventListener('click', async () => {
       const item = findSeasonItem(el.dataset.key);
       if (!item) return;
@@ -657,7 +717,6 @@ function init() {
   initSeasonFilters();
   initManualAdd();
   document.getElementById('btn-refresh-season').addEventListener('click', () => {
-    showToast('正在刷新季度列表...');
     loadSeason(true);
   });
   loadSeason();

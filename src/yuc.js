@@ -3,6 +3,13 @@
  * - 番剧总数以该页面为准（本季 + 下季，临近新季度时才发布下季）
  * - 提供星期、放送时间、总集数与「备选首播日」（Bangumi 不可用时按它往后推整季）
  * 真实播出日期仍以 Bangumi 为准。
+ *
+ * 页面两套数据都要吃：
+ * 1) 上方「按星期分栏」的周更表（div_date / date2 / date_title）：星期、时刻、集数/首播日；
+ *    末尾「网络放送 & 其他」段的块是 div_date_，没有星期，只有 .pmfs2（如「9/25网络放送」）。
+ * 2) 下方「新番介绍」扁平列表（title_main_r）：原名、译名、staff、cast、具体开播日期。
+ *    两个区域靠封面图 URL 关联；介绍列表里有而周更表没有的条目也会补进列表。
+ * 星期缺失时（网络放送等）一律用标注的开播日期反推。
  */
 
 const YUC_BASE = 'https://yuc.wiki';
@@ -68,15 +75,46 @@ function matchWeekday(text) {
   return m ? WEEKDAY_CN[m[1]] : null;
 }
 
+/**
+ * 类名匹配：页面类名带 r1 / r2 / _ / __ 等后缀（如 staff_r1、date_title__），
+ * 精确选择器 `.staff_r` 会漏掉带后缀的那批，一律按「词元前缀」找。
+ * 注意不能直接用 `[class*="cast_r"]`：它会把 broadcast_r 也匹配进来。
+ */
+function classHasPrefix(el, prefix) {
+  const cls = typeof el.className === 'string' ? el.className : '';
+  return cls.split(/\s+/).some(c => c.startsWith(prefix));
+}
+
+function findByClassPrefix(root, prefix) {
+  if (!root) return null;
+  const all = root.querySelectorAll('[class]');
+  for (let i = 0; i < all.length; i++) {
+    if (classHasPrefix(all[i], prefix)) return all[i];
+  }
+  return null;
+}
+
+/** 页面日期跨年修正：10 月页会标注次年 1 月的日期，1 月页会标注上一年 12 月的日期 */
+function resolveDateYear(year, seasonMonth, date) {
+  if (seasonMonth >= 10 && date.month <= 3) return year + 1;
+  if (seasonMonth <= 3 && date.month >= 10) return year - 1;
+  return year;
+}
+
+/** 由「页面标注的开播日期」反推星期（0=周日）；网络放送等没写星期几的条目靠它定位 */
+export function weekdayFromDate(year, seasonMonth, date) {
+  if (!date || !date.month || !date.day) return null;
+  const d = new Date(resolveDateYear(year, seasonMonth, date), date.month - 1, date.day);
+  const wd = d.getDay();
+  return Number.isNaN(wd) ? null : wd;
+}
+
 /** 由季度月 + 星期推导一个「备选首播日」（Bangumi 不可用时按此往后推整季）
  *  weekday 为 null（网络放送等无固定星期）且无具体日期时返回 null */
 function deriveStartDate(year, seasonMonth, weekday, dateHint) {
   if (dateHint) {
     // 页面里标注的具体日期，如 "8/12~"。
-    // 跨年修正：10 月页会标注次年 1 月的日期，1 月页会标注上一年 12 月的日期。
-    let y = year;
-    if (seasonMonth >= 10 && dateHint.month <= 3) y = year + 1;
-    else if (seasonMonth <= 3 && dateHint.month >= 10) y = year - 1;
+    const y = resolveDateYear(year, seasonMonth, dateHint);
     return `${y}-${pad2(dateHint.month)}-${pad2(dateHint.day)}`;
   }
   if (weekday == null) return null;
@@ -89,24 +127,26 @@ function deriveStartDate(year, seasonMonth, weekday, dateHint) {
 /**
  * 解析页面下方「新番介绍部分」的详细列表，得到每部的原名（title_jp_r）、
  * 译名（title_cn_r）与参与员工（staff_r / cast_r），按封面图 URL 建索引。
- * 周更表格里只有中文译名，原名只在详细列表里标注，借此给周更条目补上原名。
+ * 周更表格里只有中文译名，原名只在详细列表里标注，借此给周更条目补上原名；
+ * 介绍列表还带具体开播日期与制作人员，是「网络放送 & 其他」段唯一的信息来源。
+ * 标题类名带序号后缀（title_cn_r / title_cn_r1 / title_jp_r2 …），用前缀匹配。
  */
 function parseDetailList(doc) {
   const map = new Map();
-  const jpEls = doc.querySelectorAll('[class*="title_jp_r"]');
-  for (const jp of jpEls) {
-    const originalName = (jp.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!originalName) continue;
-    const table = jp.closest('table');
+  const titleEls = doc.querySelectorAll('[class*="title_main_r"]');
+  for (const titleEl of titleEls) {
+    const table = titleEl.closest('table');
     if (!table) continue;
-    const cnEl = table.querySelector('[class*="title_cn_r"]');
-    const staffEl = table.querySelector('.staff_r');
-    const castEl = table.querySelector('.cast_r');
-    // 下方详细列表里标注的具体首播日期，如 "8/12周三晚间"
-    const broadcastEl = table.querySelector('.broadcast_r');
+    const originalName = textOf(findByClassPrefix(table, 'title_jp_r'));
+    const nameCn = textOf(findByClassPrefix(table, 'title_cn_r'));
+    const staffEl = findByClassPrefix(table, 'staff_r');
+    const castEl = findByClassPrefix(table, 'cast_r');
+    // 下方详细列表里标注的具体首播日期，如 "8/12周三晚间"、"9/25网络放送"
+    const broadcastEl = findByClassPrefix(table, 'broadcast_r');
+    const broadcastRaw = broadcastEl ? textOf(broadcastEl) : '';
     let airDate = null;
-    if (broadcastEl) {
-      const dm = (broadcastEl.textContent || '').match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
+    if (broadcastRaw) {
+      const dm = broadcastRaw.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
       if (dm) airDate = { month: Number(dm[1]), day: Number(dm[2]) };
     }
     let cover = '';
@@ -119,10 +159,12 @@ function parseDetailList(doc) {
     }
     map.set(cover, {
       originalName,
-      name_cn: cnEl ? (cnEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
-      staff: staffEl ? (staffEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
-      cast: castEl ? (castEl.textContent || '').replace(/\s+/g, ' ').trim() : '',
+      name_cn: nameCn,
+      staff: staffEl ? textOf(staffEl) : '',
+      cast: castEl ? textOf(castEl) : '',
       airDate,
+      weekday: matchWeekday(broadcastRaw),
+      broadcastRaw,
     });
   }
   return map;
@@ -134,16 +176,18 @@ function parseDetailList(doc) {
  */
 export function parseSeasonHtml(html, year, seasonMonth) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  // 旧版页面（2026-07 及以前）：按星期分栏的周更表格，信息更全（含集数与具体时刻）
-  if (doc.querySelector('.div_date')) {
+  // 主结构：按星期分栏的周更表格（div_date / date2 / date_title），信息更全（含集数与具体时刻）
+  if (doc.querySelector('[class*="div_date"]')) {
     const items = parseWeekdayTable(doc, year, seasonMonth);
     if (items.length) return items;
   }
-  // 新版页面（2026-10 起）：周更表格已被移除，只剩「新番介绍」扁平列表
+  // 兜底：某些页面只有「新番介绍」扁平列表（无周更表格）
   return parseFlatList(doc, year, seasonMonth);
 }
 
-/** 旧版结构：解析「按星期分栏」的周更表格（div_date / date2 / date_title） */
+/** 周更表格：解析「按星期分栏」的周更表（div_date / date2 / date_title）
+ *  末尾还有一段「网络放送 & 其他」，块用 div_date_（带下划线），
+ *  该段没有星期几，只有开播日期（.pmfs2，如 "9/25网络放送"），由日期反推星期。 */
 function parseWeekdayTable(doc, year, seasonMonth) {
   const detailMap = parseDetailList(doc);
   const items = [];
@@ -154,13 +198,12 @@ function parseWeekdayTable(doc, year, seasonMonth) {
     const el = all[i];
     const cls = typeof el.className === 'string' ? el.className : '';
     if (cls.split(/\s+/).includes('date2')) {
-      const wk = matchWeekday(el.textContent || '');
-      if (wk != null) weekday = wk;
+      // 栏目标题：周一…周日 → 该值；「网络放送 & 其他」等无星期的段 → null（由日期反推）
+      weekday = matchWeekday(el.textContent || '');
       continue;
     }
-    // 番剧块：包含 .div_date 且以 float 左排的容器（div_date 的直接父即该块）
-    if (el.classList && el.classList.contains('div_date')) {
-      if (weekday == null) continue;
+    // 番剧块：div_date（正常档）或 div_date_（网络放送段），其直接父节点即整块
+    if (classHasPrefix(el, 'div_date')) {
       const block = el.parentElement;
       if (!block) continue;
       const item = parseAnimeBlock(block, weekday, year, seasonMonth);
@@ -168,57 +211,112 @@ function parseWeekdayTable(doc, year, seasonMonth) {
     }
   }
 
-  // 周更表格条目按封面图关联到详细列表，补上原名、具体播出日期等信息
+  // 周更表格条目按封面图关联到详细列表，补上原名、制作人员、具体播出日期
   for (const item of items) {
     const detail = detailMap.get(item.cover);
-    if (detail) {
-      item.originalName = detail.originalName;
-      item.staff = detail.staff;
-      item.cast = detail.cast;
-      // 详细列表标注的具体首播日期（broadcast_r）优先于「第一个星期几」推算
-      if (detail.airDate) {
-        item.yucStartDate = deriveStartDate(year, seasonMonth, item.weekday, detail.airDate);
-        item.hasRealDate = true;
+    if (!detail) continue;
+    if (detail.originalName) item.originalName = detail.originalName;
+    if (!item.name && detail.name_cn) item.name = detail.name_cn;
+    if (detail.staff) item.staff = detail.staff;
+    if (detail.cast) item.cast = detail.cast;
+    // 详细列表标注的具体首播日期（broadcast_r）优先于「第一个星期几」推算
+    if (detail.airDate) {
+      item.yucStartDate = deriveStartDate(year, seasonMonth, item.weekday, detail.airDate);
+      item.hasRealDate = true;
+      if (item.weekday == null) {
+        item.weekday = weekdayFromDate(year, seasonMonth, detail.airDate);
       }
     }
+  }
+  // 介绍列表里有、周更表里却没有的条目（源站偶尔把某个块注释掉，或只登记了介绍）
+  // → 单独补一条：星期按介绍里的「周X / 开播日期」反推，集数、时刻等交给 Bangumi 补
+  const seenCover = new Set(items.map(i => i.cover).filter(Boolean));
+  const seenName = new Set(items.map(i => nameKey(i.name)));
+  for (const [cover, detail] of detailMap) {
+    if (cover && seenCover.has(cover)) continue;
+    const detailName = detail.name_cn || detail.originalName;
+    if (!detailName || seenName.has(nameKey(detailName))) continue;
+    const wd = detail.weekday != null
+      ? detail.weekday
+      : weekdayFromDate(year, seasonMonth, detail.airDate);
+    items.push({
+      key: detailName,
+      name: detailName,
+      originalName: detail.originalName || '',
+      weekday: wd,
+      airTime: '',
+      totalEpisodes: null,
+      cover,
+      broadcastRaw: detail.broadcastRaw || '',
+      yucStartDate: deriveStartDate(year, seasonMonth, wd, detail.airDate),
+      hasRealDate: detail.airDate != null,
+      staff: detail.staff || '',
+      cast: detail.cast || '',
+      seasonKey: seasonKey(year, seasonMonth),
+      seasonLabel: `${year}年${pad2(seasonMonth)}月`,
+    });
+    seenName.add(nameKey(detailName));
+    if (cover) seenCover.add(cover);
   }
   return items;
 }
 
-function parseAnimeBlock(block, weekday, year, seasonMonth) {
-  const divDate = block.querySelector('.div_date');
+/** 名称比对用：去空白与标点、转小写（同一条目在周更表与介绍列表里的写法可能有细微差异） */
+function nameKey(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[\s:：·・.．,，/／\\\-—–_（）()【】[\]《》「」『』!！?？~～+＋&＆'"]/g, '');
+}
+
+function parseAnimeBlock(block, sectionWeekday, year, seasonMonth) {
+  const divDate = findByClassPrefix(block, 'div_date');
   let airTime = '';
   let totalEpisodes = null;
   let cover = '';
   let dateHint = null;
 
   if (divDate) {
-    const tEl = divDate.querySelector('.imgtext4');
-    if (tEl) {
-      const m = tEl.textContent.trim().match(/([01]?\d):(\d{2})/);
-      if (m) airTime = `${m[1].padStart(2, '0')}:${m[2]}`;
+    // 时刻：imgtext4 / imgtext5（无日期只有时刻的条目）；完结的季度页会把时刻换成
+    // imgtext2「完结」，所以取第一个能解析出时刻的那个。深夜档写作 24:35 / 25:30
+    //（跨零点），按 24h 取模还原成真实时刻。
+    for (const tEl of divDate.querySelectorAll('[class*="imgtext"]')) {
+      const m = tEl.textContent.trim().match(/(\d{1,2}):(\d{2})/);
+      if (!m) continue;
+      airTime = `${pad2(Number(m[1]) % 24)}:${m[2]}`;
+      break;
     }
-    // 集数：形如 (全13话)，常见于 .imgep
-    const epEl = divDate.querySelector('.imgep');
-    if (epEl) {
-      const t = epEl.textContent.trim();
-      const totalMatch = t.match(/全\s*(\d{1,3})\s*话/);
-      if (totalMatch) totalEpisodes = Number(totalMatch[1]);
-    }
-    // 首播日期：形如 8/12~，常见于 .imgep2（部分番剧无集数只有日期）；也兼容 .imgep 中的日期
-    const dateEl = divDate.querySelector('.imgep2') || divDate.querySelector('.imgep');
-    if (dateEl) {
-      const t = dateEl.textContent.trim();
-      const dm = t.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
-      if (dm) dateHint = { month: Number(dm[1]), day: Number(dm[2]) };
-    }
+    // 集数与日期都可能落在 .imgep / .imgep2，且两者互斥出现，直接扫整块文字
+    const divText = textOf(divDate);
+    const totalMatch = divText.match(/全\s*(\d{1,3})\s*话/);
+    if (totalMatch) totalEpisodes = Number(totalMatch[1]);
+    const dm = divText.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
+    if (dm) dateHint = { month: Number(dm[1]), day: Number(dm[2]) };
     const img = divDate.querySelector('img');
     if (img) cover = img.getAttribute('data-src') || img.getAttribute('src') || '';
   }
 
+  // 「网络放送 & 其他」段：信息在右侧表格里 —— .pmfs2 播送方式+日期、.pmex 集数
+  const table = block.querySelector('table');
+  if (table) {
+    if (!dateHint) {
+      const dm = textOf(findByClassPrefix(table, 'pmfs2')).match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
+      if (dm) dateHint = { month: Number(dm[1]), day: Number(dm[2]) };
+    }
+    if (totalEpisodes == null) {
+      const m = textOf(findByClassPrefix(table, 'pmex')).match(/全\s*(\d{1,3})\s*话/);
+      if (m) totalEpisodes = Number(m[1]);
+    }
+  }
+
   const titleTd = block.querySelector('td[class*="date_title"]');
-  const name = titleTd ? titleTd.textContent.replace(/\s+/g, ' ').trim() : '';
+  const name = titleTd ? textOf(titleTd) : '';
   if (!name) return null;
+
+  // 星期：栏目表头优先；「网络放送 & 其他」段没写星期几，用开播日期反推
+  const weekday = sectionWeekday != null ? sectionWeekday : weekdayFromDate(year, seasonMonth, dateHint);
+  // 网络放送 + 标注「全N话」= 一次性全部放完（Netflix 等批量上架）→ 播出日只作定位，
+  // 加入追番时会把所有集数压在同一天，不按周往后推
+  const batchRelease = classHasPrefix(divDate, 'div_date_') && totalEpisodes != null;
 
   return {
     key: name,
@@ -229,6 +327,7 @@ function parseAnimeBlock(block, weekday, year, seasonMonth) {
     cover,
     yucStartDate: deriveStartDate(year, seasonMonth, weekday, dateHint),
     hasRealDate: dateHint != null,
+    batchRelease,
     seasonKey: seasonKey(year, seasonMonth),
     seasonLabel: `${year}年${pad2(seasonMonth)}月`,
   };
@@ -251,8 +350,8 @@ function coverOfTable(table) {
 }
 
 /**
- * 解析新版条目的播出标注，如 "10/3周六深夜"、"9/25网络放送"、"周二深夜"。
- * 新版页面不再给出具体时刻（旧版 .imgtext4 才有）与总集数，故只取日期与星期。
+ * 解析介绍条目的播出标注，如 "10/3周六深夜"、"9/25网络放送"、"周二深夜"。
+ * 介绍列表不给出具体时刻与总集数，故只取日期与星期。
  */
 function parseBroadcast(text) {
   const t = String(text || '');
@@ -265,9 +364,9 @@ function parseBroadcast(text) {
 }
 
 /**
- * 新版结构（2026-10 起）：页面只保留「新番介绍」扁平列表，旧的周更表格
- * （.date2 星期表头 / .div_date 番剧块）已全部移除，因此按 td.title_main_r
- * 逐条解析，星期与首播日从条目的 .broadcast_r 文本中取。
+ * 兜底结构：页面没有周更表格、只有「新番介绍」扁平列表时，
+ * 按 td.title_main_r 逐条解析，星期与首播日从条目的 .broadcast_r 文本中取；
+ * 没写星期几（网络放送等）则由标注的开播日期反推。
  */
 function parseFlatList(doc, year, seasonMonth) {
   const items = [];
@@ -277,8 +376,8 @@ function parseFlatList(doc, year, seasonMonth) {
     const table = cell.closest('table');
     if (!table) continue;
     // 标题类名带序号后缀（title_cn_r / title_cn_r1 / title_jp_r2 …），用前缀匹配
-    const name = textOf(table.querySelector('[class*="title_cn_r"]'));
-    const originalName = textOf(table.querySelector('[class*="title_jp_r"]'));
+    const name = textOf(findByClassPrefix(table, 'title_cn_r'));
+    const originalName = textOf(findByClassPrefix(table, 'title_jp_r'));
     const title = name || originalName;
     if (!title) continue;
 
@@ -287,20 +386,25 @@ function parseFlatList(doc, year, seasonMonth) {
     keyCount.set(title, dup + 1);
     const key = dup ? `${title} (${dup + 1})` : title;
 
-    const bc = parseBroadcast(textOf(table.querySelector('.broadcast_r')));
+    const bc = parseBroadcast(textOf(findByClassPrefix(table, 'broadcast_r')));
+    const weekday = bc.weekday != null ? bc.weekday : weekdayFromDate(year, seasonMonth, bc.date);
+    const epMatch = textOf(findByClassPrefix(table, 'broadcast_ex_r')).match(/全\s*(\d{1,3})\s*话/);
+    const totalEpisodes = epMatch ? Number(epMatch[1]) : null;
     items.push({
       key,
       name: title,
       originalName,
-      weekday: bc.weekday, // 网络放送等无固定星期，为 null
-      airTime: '', // 新版页面不再给出具体时刻，交由 Bangumi 补全
-      totalEpisodes: null, // 新版页面不再给出集数，交由 Bangumi 补全
+      weekday,
+      airTime: '', // 扁平列表不给出具体时刻，交由 Bangumi 补全
+      totalEpisodes,
       cover: coverOfTable(table),
       broadcastRaw: bc.raw,
-      yucStartDate: deriveStartDate(year, seasonMonth, bc.weekday, bc.date),
+      yucStartDate: deriveStartDate(year, seasonMonth, weekday, bc.date),
       hasRealDate: bc.date != null,
-      staff: textOf(table.querySelector('[class*="staff_r"]')),
-      cast: textOf(table.querySelector('[class*="cast_r"]')),
+      // 网络放送 + 全N话 = 一次性全部放完
+      batchRelease: /网络放送/.test(bc.raw) && totalEpisodes != null,
+      staff: textOf(findByClassPrefix(table, 'staff_r')),
+      cast: textOf(findByClassPrefix(table, 'cast_r')),
       seasonKey: seasonKey(year, seasonMonth),
       seasonLabel: `${year}年${pad2(seasonMonth)}月`,
     });
